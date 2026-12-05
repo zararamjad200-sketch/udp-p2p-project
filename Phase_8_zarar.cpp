@@ -2,12 +2,9 @@
 #include "../include/socket_utils.h"
 #include <iostream>
 #include <sstream>
-#include <iomanip>
 #include <chrono>
 #include <thread>
 #include <filesystem>
-#include <unordered_set>
-#include <unordered_map>
 #include <algorithm>
 #include <cctype>
 #include <unistd.h>
@@ -16,6 +13,9 @@
 namespace fs = std::filesystem;
 
 namespace {
+constexpr const char* META_PREFIX = "__META__\n";
+constexpr const char* PEERS_PREFIX = "__PEERS__\n";
+
 bool is_all_digits(const std::string& s) {
     return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) {
         return std::isdigit(c) != 0;
@@ -64,6 +64,17 @@ P2PEngine::P2PEngine(
       download_mgr_(download_mgr),
       fault_mgr_(fault_mgr) {}
 
+P2PEngine::AlivePeerState P2PEngine::collect_alive_state() const {
+    AlivePeerState state;
+    state.peers = peer_mgr_.get_active_peers();
+    for (const auto& p : state.peers) {
+        state.ids.insert(p.peer_id);
+        state.id_vec.push_back(p.peer_id);
+        state.endpoints[p.peer_id] = {p.ip, p.port};
+    }
+    return state;
+}
+
 void P2PEngine::send_raw_packet(
     const std::string& ip,
     uint16_t port,
@@ -71,10 +82,8 @@ void P2PEngine::send_raw_packet(
     uint32_t seq_num,
     const std::string& payload
 ) {
-    if (ip.empty() || port == 0) {
-        return;
-    }
-    std::vector<uint8_t> raw = serialize_packet(type, cfg_.self_id, seq_num, payload, 0);
+    if (ip.empty() || port == 0) return;
+    std::vector<uint8_t> raw = serialize_packet(type, cfg_.self_id, seq_num, payload);
     send_udp_to(udp_sock_, ip, port, raw.data(), raw.size());
 }
 
@@ -86,31 +95,105 @@ void P2PEngine::send_binary_packet_to(
     const uint8_t* data,
     uint32_t len
 ) {
-    if (ip.empty() || port == 0) {
-        return;
-    }
-    std::vector<uint8_t> raw = serialize_binary_packet(type, cfg_.self_id, seq_num, data, len, 0);
+    if (ip.empty() || port == 0) return;
+    std::vector<uint8_t> raw = serialize_binary_packet(type, cfg_.self_id, seq_num, data, len);
     send_udp_to(udp_sock_, ip, port, raw.data(), raw.size());
 }
 
-void P2PEngine::send_join_to_bootstrap() {
-    if (cfg_.bootstrap_ip.empty() || cfg_.bootstrap_port == 0) {
+void P2PEngine::send_join_packet(const std::string& target_ip, uint16_t target_port) {
+    if (target_ip.empty() || target_port == 0) return;
+    std::string self_ep = PeerManager::encode_peer_endpoint(cfg_.bind_ip, cfg_.port);
+    send_raw_packet(target_ip, target_port, MessageType::JOIN, 0, self_ep);
+}
+
+void P2PEngine::send_peer_mesh_snapshot(
+    const std::string& target_ip,
+    uint16_t target_port,
+    const std::vector<PeerInfo>& peers
+) {
+    if (target_ip.empty() || target_port == 0) return;
+    std::ostringstream oss;
+    oss << PEERS_PREFIX;
+    oss << cfg_.self_id << "|" << cfg_.bind_ip << "|" << cfg_.port << "\n";
+    for (const auto& p : peers) {
+        if (p.peer_id != cfg_.self_id && p.active && !p.ip.empty() && p.port != 0) {
+            oss << p.peer_id << "|" << p.ip << "|" << p.port << "\n";
+        }
+    }
+    send_raw_packet(target_ip, target_port, MessageType::JOIN, 0, oss.str());
+}
+
+void P2PEngine::announce_peer_to_mesh(uint32_t peer_id, const std::string& ip, uint16_t port) {
+    if (peer_id == 0 || peer_id == cfg_.self_id || ip.empty() || port == 0) return;
+    std::string entry = std::string(PEERS_PREFIX) + std::to_string(peer_id) + "|" + ip + "|" + std::to_string(port) + "\n";
+    for (const auto& p : peer_mgr_.get_active_peers()) {
+        if (p.peer_id != peer_id) {
+            send_raw_packet(p.ip, p.port, MessageType::JOIN, 0, entry);
+        }
+    }
+}
+
+void P2PEngine::handle_peer_list_payload(const std::string& payload) {
+    std::istringstream iss(payload.substr(std::string(PEERS_PREFIX).size()));
+    std::string line;
+    while (std::getline(iss, line)) {
+        line = trim_copy(line);
+        if (line.empty()) continue;
+
+        size_t first_bar = line.find('|');
+        size_t second_bar = (first_bar == std::string::npos) ? std::string::npos : line.find('|', first_bar + 1);
+        if (first_bar == std::string::npos || second_bar == std::string::npos) continue;
+
+        try {
+            uint32_t pid = static_cast<uint32_t>(std::stoul(line.substr(0, first_bar)));
+            std::string pip = line.substr(first_bar + 1, second_bar - first_bar - 1);
+            int pport = std::stoi(line.substr(second_bar + 1));
+            if (pid != 0 && pid != cfg_.self_id && !pip.empty() && pport > 0 && pport <= 65535) {
+                bool was_known = peer_mgr_.is_peer_active(pid);
+                uint16_t uport = static_cast<uint16_t>(pport);
+                peer_mgr_.upsert_peer(pid, pip, uport);
+                if (!was_known) {
+                    std::cout << "\n[PEER JOIN] Peer " << pid
+                              << " connected (" << pip << ":" << uport << ")\n";
+                    send_join_packet(pip, uport);
+                    broadcast_metadata(pip, uport);
+                }
+            }
+        } catch (...) {
+        }
+    }
+}
+
+void P2PEngine::broadcast_metadata(const std::string& target_ip, uint16_t target_port) {
+    std::string meta_payload = file_mgr_.export_metadata_payload();
+    if (meta_payload.empty()) return;
+
+    std::string full_msg = std::string(META_PREFIX) + meta_payload;
+    if (!target_ip.empty() && target_port != 0) {
+        send_raw_packet(target_ip, target_port, MessageType::CHAT, 0, full_msg);
         return;
     }
-    std::string self_ep = PeerManager::encode_peer_endpoint(cfg_.bind_ip, cfg_.port);
-    send_raw_packet(cfg_.bootstrap_ip, cfg_.bootstrap_port, MessageType::JOIN, 0, self_ep);
-
-    std::string meta_payload = file_mgr_.export_metadata_payload();
-    if (!meta_payload.empty()) {
-        send_raw_packet(cfg_.bootstrap_ip, cfg_.bootstrap_port, MessageType::CHAT, 0, "__META__\n" + meta_payload);
+    for (const auto& p : peer_mgr_.get_active_peers()) {
+        send_raw_packet(p.ip, p.port, MessageType::CHAT, 0, full_msg);
     }
+}
+
+void P2PEngine::send_chunk_requests(const std::vector<ChunkTask>& tasks) {
+    for (const auto& t : tasks) {
+        std::string req_payload = std::to_string(t.file_id) + ":" + std::to_string(t.chunk_index);
+        send_raw_packet(t.target_ip, t.target_port, MessageType::CHUNK_REQUEST, t.chunk_index, req_payload);
+    }
+}
+
+void P2PEngine::send_join_to_bootstrap() {
+    if (cfg_.bootstrap_ip.empty() || cfg_.bootstrap_port == 0) return;
+    send_join_packet(cfg_.bootstrap_ip, cfg_.bootstrap_port);
+    broadcast_metadata(cfg_.bootstrap_ip, cfg_.bootstrap_port);
 }
 
 void P2PEngine::broadcast_chat(const std::string& text) {
     uint32_t seq = chat_mgr_.next_outgoing_seq();
-    std::vector<PeerInfo> active = peer_mgr_.get_active_peers();
-
-    for (const auto& p : active) {
+    for (const auto& p : peer_mgr_.get_active_peers()) {
         send_raw_packet(p.ip, p.port, MessageType::CHAT, seq, text);
         chat_mgr_.track_outgoing_message(p.peer_id, p.ip, p.port, seq, text);
     }
@@ -122,16 +205,10 @@ void P2PEngine::process_incoming_datagrams() {
         std::string src_ip;
         uint16_t src_port = 0;
         ssize_t n = recv_udp_from(udp_sock_, buf.data(), buf.size(), src_ip, src_port);
-        if (n <= 0) {
-            break;
-        }
+        if (n <= 0) break;
 
         PacketHeader hdr{};
-        if (!deserialize_header(buf.data(), static_cast<size_t>(n), hdr)) {
-            continue;
-        }
-
-        if (hdr.sender_id == cfg_.self_id) {
+        if (!deserialize_header(buf.data(), static_cast<size_t>(n), hdr) || hdr.sender_id == cfg_.self_id) {
             continue;
         }
 
@@ -144,23 +221,33 @@ void P2PEngine::process_incoming_datagrams() {
             static_cast<size_t>(hdr.payload_len)
         );
 
-        MessageType mtype = static_cast<MessageType>(hdr.msg_type);
-
-        switch (mtype) {
+        switch (static_cast<MessageType>(hdr.msg_type)) {
             case MessageType::JOIN: {
+                const std::string peers_prefix(PEERS_PREFIX);
+                if (payload.rfind(peers_prefix, 0) == 0) {
+                    handle_peer_list_payload(payload);
+                    break;
+                }
+
                 std::string ep_ip;
                 uint16_t ep_port = 0;
+                std::string effective_ip = src_ip;
+                uint16_t effective_port = src_port;
                 if (PeerManager::decode_peer_endpoint(payload, ep_ip, ep_port)) {
-                    peer_mgr_.upsert_peer(hdr.sender_id, ep_ip, ep_port);
+                    effective_ip = ep_ip;
+                    effective_port = ep_port;
+                    peer_mgr_.upsert_peer(hdr.sender_id, effective_ip, effective_port);
                 }
+
                 if (was_inactive) {
                     std::cout << "\n[PEER JOIN] Peer " << hdr.sender_id
-                              << " connected/rejoined (" << src_ip << ":" << src_port << ")\n";
+                              << " connected/rejoined (" << effective_ip << ":" << effective_port << ")\n";
+                    announce_peer_to_mesh(hdr.sender_id, effective_ip, effective_port);
                 }
-                std::string meta_payload = file_mgr_.export_metadata_payload();
-                if (!meta_payload.empty()) {
-                    send_raw_packet(src_ip, src_port, MessageType::CHAT, 0, "__META__\n" + meta_payload);
-                }
+
+                send_peer_mesh_snapshot(effective_ip, effective_port, peer_mgr_.get_active_peers());
+                broadcast_metadata(effective_ip, effective_port);
+
                 if (active_download_file_id_ != 0) {
                     std::cout << "\n[RESUME READY] Peer " << hdr.sender_id
                               << " online -> resuming remaining chunks for File ID="
@@ -170,15 +257,10 @@ void P2PEngine::process_incoming_datagrams() {
             }
             case MessageType::LEAVE: {
                 peer_mgr_.mark_peer_left(hdr.sender_id);
-                std::unordered_set<uint32_t> alive_ids;
-                std::vector<uint32_t> alive_vec;
-                for (const auto& p : peer_mgr_.get_active_peers()) {
-                    alive_ids.insert(p.peer_id);
-                    alive_vec.push_back(p.peer_id);
-                }
-                fault_mgr_.handle_peer_failure(hdr.sender_id, alive_ids, file_mgr_, chat_mgr_, download_mgr_);
+                AlivePeerState alive = collect_alive_state();
+                fault_mgr_.handle_peer_failure(hdr.sender_id, alive.ids, file_mgr_, chat_mgr_, download_mgr_);
                 std::cout << "\n[FAILOVER] Peer " << hdr.sender_id
-                          << " left -> active peers: " << format_peer_list(alive_vec) << "\n";
+                          << " left -> active peers: " << format_peer_list(alive.id_vec) << "\n";
                 break;
             }
             case MessageType::HEARTBEAT: {
@@ -189,10 +271,10 @@ void P2PEngine::process_incoming_datagrams() {
                 break;
             }
             case MessageType::CHAT: {
-                const std::string meta_prefix = "__META__\n";
-                if (payload.rfind(meta_prefix, 0) == 0) {
+                const std::string prefix(META_PREFIX);
+                if (payload.rfind(prefix, 0) == 0) {
                     size_t before_count = file_mgr_.get_files().size();
-                    file_mgr_.import_metadata_payload(hdr.sender_id, payload.substr(meta_prefix.size()));
+                    file_mgr_.import_metadata_payload(hdr.sender_id, payload.substr(prefix.size()));
                     if (file_mgr_.get_files().size() > before_count) {
                         std::cout << "\n[FILE SYNC] Metadata received from Peer "
                                   << hdr.sender_id << " (type 'files' to inspect chunks & replicas)\n";
@@ -256,12 +338,7 @@ void P2PEngine::process_incoming_datagrams() {
                         std::cout << "\n[CHUNK <- Peer " << hdr.sender_id << "] Chunk #" << hdr.seq_num
                                   << " | Progress: " << received_chunks_count_ << "/" << tot << " (" << pct << "%)\n";
 
-                        std::string meta_payload = file_mgr_.export_metadata_payload();
-                        if (!meta_payload.empty()) {
-                            for (const auto& p : peer_mgr_.get_active_peers()) {
-                                send_raw_packet(p.ip, p.port, MessageType::CHAT, 0, "__META__\n" + meta_payload);
-                            }
-                        }
+                        broadcast_metadata();
 
                         if (done) {
                             std::cout << "========================================\n"
@@ -287,38 +364,29 @@ void P2PEngine::process_periodic_ticks() {
     static auto last_progress_print = std::chrono::steady_clock::now();
 
     auto now = std::chrono::steady_clock::now();
-    auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_tick).count();
-    if (elapsed < 150) {
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_tick).count() < 150) {
         return;
     }
     last_tick = now;
 
     auto timed_out = peer_mgr_.check_timeouts();
-    std::vector<PeerInfo> active_peers = peer_mgr_.get_active_peers();
-
-    std::unordered_set<uint32_t> alive_set;
-    std::vector<uint32_t> alive_vec;
-    std::unordered_map<uint32_t, std::pair<std::string, uint16_t>> alive_endpoints;
-
-    for (const auto& p : active_peers) {
-        alive_set.insert(p.peer_id);
-        alive_vec.push_back(p.peer_id);
-        alive_endpoints[p.peer_id] = {p.ip, p.port};
-    }
+    AlivePeerState alive = collect_alive_state();
 
     for (uint32_t dead_id : timed_out) {
-        fault_mgr_.handle_peer_failure(dead_id, alive_set, file_mgr_, chat_mgr_, download_mgr_);
+        fault_mgr_.handle_peer_failure(dead_id, alive.ids, file_mgr_, chat_mgr_, download_mgr_);
         std::cout << "\n[FAILOVER] Peer " << dead_id
                   << " offline (heartbeat timeout) -> active peers: "
-                  << format_peer_list(alive_vec) << "\n";
+                  << format_peer_list(alive.id_vec) << "\n";
     }
+    if (!alive.id_vec.empty()) {
+    std::vector<uint32_t> mesh_peers = alive.id_vec;
+    mesh_peers.push_back(cfg_.self_id);
+    file_mgr_.distribute_replicas(mesh_peers);
+    fault_mgr_.plan_re_replication(file_mgr_, alive.id_vec, MIN_REPLICAS_PER_CHUNK);
+}
 
-    if (!alive_vec.empty()) {
-        file_mgr_.distribute_replicas(alive_vec);
-        fault_mgr_.plan_re_replication(file_mgr_, alive_vec, MIN_REPLICAS_PER_CHUNK);
-    }
 
-    for (const auto& p : active_peers) {
+    for (const auto& p : alive.peers) {
         send_raw_packet(p.ip, p.port, MessageType::HEARTBEAT, 0, "");
     }
 
@@ -330,17 +398,13 @@ void P2PEngine::process_periodic_ticks() {
     }
 
     if (active_download_file_id_ != 0) {
-        download_mgr_.handle_timeouts_and_peer_loss(alive_set);
+        download_mgr_.handle_timeouts_and_peer_loss(alive.ids);
         auto tasks = download_mgr_.schedule_next_requests(
-            active_download_file_id_, file_mgr_, alive_endpoints, 2
+            active_download_file_id_, file_mgr_, alive.endpoints, 2
         );
-        for (const auto& t : tasks) {
-            std::string req_payload = std::to_string(t.file_id) + ":" + std::to_string(t.chunk_index);
-            send_raw_packet(t.target_ip, t.target_port, MessageType::CHUNK_REQUEST, t.chunk_index, req_payload);
-        }
+        send_chunk_requests(tasks);
 
-        auto prog_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_progress_print).count();
-        if (prog_elapsed >= 1500) {
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(now - last_progress_print).count() >= 1500) {
             last_progress_print = now;
             auto fit = file_mgr_.get_files().find(active_download_file_id_);
             uint32_t total = (fit != file_mgr_.get_files().end() && fit->second.total_chunks > 0)
@@ -360,7 +424,7 @@ void P2PEngine::process_periodic_ticks() {
                 std::cout << "\n[PROGRESS] " << fname
                           << " | " << done_cnt << "/" << total << " chunks (" << pct << "%)"
                           << " | Remaining: " << rem_cnt
-                          << " | Active Peers: " << format_peer_list(alive_vec) << "\n";
+                          << " | Active Peers: " << format_peer_list(alive.id_vec) << "\n";
             }
         }
     }
@@ -368,9 +432,7 @@ void P2PEngine::process_periodic_ticks() {
 
 void P2PEngine::execute_command(const std::string& raw_line, bool& should_exit) {
     std::string line = trim_copy(raw_line);
-    if (line.empty()) {
-        return;
-    }
+    if (line.empty()) return;
 
     if (line == "quit" || line == "exit") {
         for (const auto& p : peer_mgr_.get_active_peers()) {
@@ -426,10 +488,7 @@ void P2PEngine::execute_command(const std::string& raw_line, bool& should_exit) 
             return;
         }
         file_mgr_.scan_local_directory();
-        std::string meta_payload = file_mgr_.export_metadata_payload();
-        for (const auto& p : peer_mgr_.get_active_peers()) {
-            send_raw_packet(p.ip, p.port, MessageType::CHAT, 0, "__META__\n" + meta_payload);
-        }
+        broadcast_metadata();
         std::cout << "[UPLOADED & SYNCED] '" << dest.filename().string()
                   << "' added to " << cfg_.data_dir << " and metadata broadcasted to active peers.\n";
         return;
@@ -451,9 +510,7 @@ void P2PEngine::execute_command(const std::string& raw_line, bool& should_exit) 
             try {
                 uint32_t fid = static_cast<uint32_t>(std::stoul(target));
                 auto it = files.find(fid);
-                if (it != files.end()) {
-                    matched = &it->second;
-                }
+                if (it != files.end()) matched = &it->second;
             } catch (...) {
                 matched = nullptr;
             }
@@ -477,21 +534,13 @@ void P2PEngine::execute_command(const std::string& raw_line, bool& should_exit) 
             std::cout << "\n[DOWNLOAD STARTED] " << matched->file_name
                       << " (ID=" << matched->file_id << ", Total Chunks=" << matched->total_chunks << ")\n";
 
-            std::unordered_set<uint32_t> alive_set;
-            std::unordered_map<uint32_t, std::pair<std::string, uint16_t>> alive_endpoints;
-            for (const auto& p : peer_mgr_.get_active_peers()) {
-                alive_set.insert(p.peer_id);
-                alive_endpoints[p.peer_id] = {p.ip, p.port};
-            }
-            download_mgr_.handle_timeouts_and_peer_loss(alive_set);
+            AlivePeerState alive = collect_alive_state();
+            download_mgr_.handle_timeouts_and_peer_loss(alive.ids);
             auto tasks = download_mgr_.schedule_next_requests(
-                active_download_file_id_, file_mgr_, alive_endpoints, 2
+                active_download_file_id_, file_mgr_, alive.endpoints, 2
             );
             std::cout << "[SEND REQ] Scheduled " << tasks.size() << " chunk request(s)\n";
-            for (const auto& t : tasks) {
-                std::string req_payload = std::to_string(t.file_id) + ":" + std::to_string(t.chunk_index);
-                send_raw_packet(t.target_ip, t.target_port, MessageType::CHUNK_REQUEST, t.chunk_index, req_payload);
-            }
+            send_chunk_requests(tasks);
         }
         return;
     }
@@ -510,9 +559,7 @@ void P2PEngine::process_stdin_commands(bool& should_exit) {
         if (ch == '\n') {
             execute_command(stdin_line_buf_, should_exit);
             stdin_line_buf_.clear();
-            if (should_exit) {
-                return;
-            }
+            if (should_exit) return;
         } else if (ch != '\r') {
             stdin_line_buf_.push_back(ch);
         }
