@@ -3,6 +3,10 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include "protocol.h"
 #include "peer_manager.h"
 #include "chat_manager.h"
@@ -34,6 +38,13 @@ public:
     void run();
 
 private:
+    struct AlivePeerState {
+        std::vector<PeerInfo> peers;
+        std::unordered_set<uint32_t> ids;
+        std::vector<uint32_t> id_vec;
+        std::unordered_map<uint32_t, std::pair<std::string, uint16_t>> endpoints;
+    };
+
     EngineConfig cfg_;
     int udp_sock_;
     PeerManager& peer_mgr_;
@@ -45,6 +56,8 @@ private:
     uint32_t active_download_file_id_ = 0;
     uint32_t received_chunks_count_ = 0;
     std::string stdin_line_buf_;
+
+    AlivePeerState collect_alive_state() const;
     void send_raw_packet(
         const std::string& ip,
         uint16_t port,
@@ -52,7 +65,6 @@ private:
         uint32_t seq_num,
         const std::string& payload
     );
-
     void send_binary_packet_to(
         const std::string& ip,
         uint16_t port,
@@ -61,7 +73,12 @@ private:
         const uint8_t* data,
         uint32_t len
     );
-
+    void send_join_packet(const std::string& target_ip, uint16_t target_port);
+    void send_peer_mesh_snapshot(const std::string& target_ip, uint16_t target_port, const std::vector<PeerInfo>& peers);
+    void announce_peer_to_mesh(uint32_t peer_id, const std::string& ip, uint16_t port);
+    void handle_peer_list_payload(const std::string& payload);
+    void broadcast_metadata(const std::string& target_ip = "", uint16_t target_port = 0);
+    void send_chunk_requests(const std::vector<ChunkTask>& tasks);
     void send_join_to_bootstrap();
     void broadcast_chat(const std::string& text);
     void process_incoming_datagrams();
