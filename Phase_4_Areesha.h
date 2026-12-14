@@ -71,7 +71,7 @@ public:
     void drop_pending_for_peer(uint32_t peer_id);
 
 private:
-    struct Sender OrderState {
+    struct SenderOrderState {
         uint32_t expected_seq = 1;
         std::unordered_set<uint32_t> delivered_seqs;
         std::map<uint32_t, std::string> reorder_buffer;
