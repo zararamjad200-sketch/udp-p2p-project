@@ -379,9 +379,7 @@ void P2PEngine::process_periodic_ticks() {
                   << format_peer_list(alive.id_vec) << "\n";
     }
     if (!alive.id_vec.empty()) {
-    std::vector<uint32_t> mesh_peers = alive.id_vec;
-    mesh_peers.push_back(cfg_.self_id);
-    file_mgr_.distribute_replicas(mesh_peers);
+        file_mgr_.retain_only_active_replicas(alive.ids);
     fault_mgr_.plan_re_replication(file_mgr_, alive.id_vec, MIN_REPLICAS_PER_CHUNK);
 }
 
