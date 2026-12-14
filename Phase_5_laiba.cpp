@@ -6,9 +6,6 @@
 
 namespace fs = std::filesystem;
 
-// ==========================================
-// PHASE 5: FILE CHUNKING & REPLICATION LOGIC
-// ==========================================
 FileManager::FileManager(uint32_t self_id, const std::string& data_dir, uint32_t chunk_size)
     : self_id_(self_id),
       data_dir_(data_dir),
@@ -19,7 +16,7 @@ uint64_t FileManager::make_chunk_key(uint32_t file_id, uint32_t chunk_index) {
 }
 
 uint32_t FileManager::compute_simple_checksum(const uint8_t* data, size_t len) {
-    uint32_t sum = 0x811c9dc5u; // FNV-1a style seed
+    uint32_t sum = 0x811c9dc5u;
     for (size_t i = 0; i < len; ++i) {
         sum ^= static_cast<uint32_t>(data[i]);
         sum *= 0x01000193u;
@@ -42,34 +39,21 @@ std::string FileManager::chunk_storage_path(uint32_t file_id, uint32_t chunk_ind
 
 bool FileManager::scan_local_directory() {
     std::error_code ec;
-    if (!fs::exists(data_dir_, ec)) {
-        fs::create_directories(data_dir_, ec);
-    }
     fs::create_directories(data_dir_ + "/.chunks", ec);
-
     if (!fs::exists(data_dir_, ec) || !fs::is_directory(data_dir_, ec)) {
         return false;
     }
 
     for (const auto& entry : fs::directory_iterator(data_dir_, ec)) {
-        if (!entry.is_regular_file(ec)) {
-            continue;
-        }
-
+        if (!entry.is_regular_file(ec)) continue;
         std::string filename = entry.path().filename().string();
-        if (!filename.empty() && filename[0] == '.') {
-            continue; // Skip hidden/chunk cache files
-        }
+        if (filename.empty() || filename[0] == '.') continue;
 
         uint64_t fsize = entry.file_size(ec);
-        if (fsize == 0) {
-            continue;
-        }
+        if (fsize == 0) continue;
 
         std::ifstream ifs(entry.path(), std::ios::binary);
-        if (!ifs.is_open()) {
-            continue;
-        }
+        if (!ifs.is_open()) continue;
 
         uint32_t fid = generate_file_id(filename);
         uint32_t total_chunks = static_cast<uint32_t>((fsize + chunk_size_ - 1) / chunk_size_);
@@ -85,9 +69,7 @@ bool FileManager::scan_local_directory() {
         for (uint32_t c = 0; c < total_chunks; ++c) {
             ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(chunk_size_));
             std::streamsize bytes_read = ifs.gcount();
-            if (bytes_read <= 0) {
-                break;
-            }
+            if (bytes_read <= 0) break;
 
             size_t u_read = static_cast<size_t>(bytes_read);
             uint32_t csum = compute_simple_checksum(buf.data(), u_read);
@@ -109,17 +91,11 @@ bool FileManager::scan_local_directory() {
 
         files_[fid] = fmeta;
     }
-
     return true;
 }
 
-bool FileManager::read_chunk_bytes(
-    uint32_t file_id,
-    uint32_t chunk_index,
-    std::vector<uint8_t>& out_bytes
-) const {
+bool FileManager::read_chunk_bytes(uint32_t file_id, uint32_t chunk_index, std::vector<uint8_t>& out_bytes) const {
     uint64_t ckey = make_chunk_key(file_id, chunk_index);
-
     auto cache_it = local_chunk_cache_.find(ckey);
     if (cache_it != local_chunk_cache_.end()) {
         out_bytes = cache_it->second;
@@ -139,15 +115,10 @@ bool FileManager::read_chunk_bytes(
     }
 
     auto file_it = files_.find(file_id);
-    if (file_it == files_.end()) {
-        return false;
-    }
+    if (file_it == files_.end()) return false;
 
-    std::string full_path = data_dir_ + "/" + file_it->second.file_name;
-    std::ifstream f_ifs(full_path, std::ios::binary);
-    if (!f_ifs.is_open()) {
-        return false;
-    }
+    std::ifstream f_ifs(data_dir_ + "/" + file_it->second.file_name, std::ios::binary);
+    if (!f_ifs.is_open()) return false;
 
     uint64_t offset = static_cast<uint64_t>(chunk_index) * file_it->second.chunk_size;
     f_ifs.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
@@ -158,7 +129,6 @@ bool FileManager::read_chunk_bytes(
         out_bytes.clear();
         return false;
     }
-
     out_bytes.resize(static_cast<size_t>(got));
     return true;
 }
@@ -169,23 +139,15 @@ bool FileManager::store_received_chunk(
     uint32_t from_peer_id,
     const std::vector<uint8_t>& data
 ) {
-    if (data.empty()) {
-        return false;
-    }
+    if (data.empty()) return false;
 
     std::error_code ec;
     fs::create_directories(data_dir_ + "/.chunks", ec);
 
-    std::string cpath = chunk_storage_path(file_id, chunk_index);
-    std::ofstream ofs(cpath, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) {
-        return false;
-    }
-
+    std::ofstream ofs(chunk_storage_path(file_id, chunk_index), std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) return false;
     ofs.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
-    if (!ofs.good()) {
-        return false;
-    }
+    if (!ofs.good()) return false;
 
     uint64_t ckey = make_chunk_key(file_id, chunk_index);
     local_chunk_cache_[ckey] = data;
@@ -203,32 +165,25 @@ bool FileManager::store_received_chunk(
         std::find(cmeta.replica_peer_ids.begin(), cmeta.replica_peer_ids.end(), from_peer_id) == cmeta.replica_peer_ids.end()) {
         cmeta.replica_peer_ids.push_back(from_peer_id);
     }
-
     return true;
 }
 
-void FileManager::distribute_replicas(const std::vector<uint32_t>& all_active_peer_ids) {
-    if (all_active_peer_ids.empty()) {
-        return;
-    }
-
-    // Round-robin assignment across peers so no single peer owns all chunks of a file
-    size_t rr_idx = 0;
+void FileManager::prune_peer_from_replicas(uint32_t peer_id) {
     for (auto& kv : chunks_) {
-        ChunkMeta& cmeta = kv.second;
-        size_t target_replicas = std::min(MIN_REPLICAS_PER_CHUNK, all_active_peer_ids.size());
+        auto& reps = kv.second.replica_peer_ids;
+        reps.erase(std::remove(reps.begin(), reps.end(), peer_id), reps.end());
+    }
+}
 
-        size_t safety_guard = 0;
-        while (cmeta.replica_peer_ids.size() < target_replicas && safety_guard < all_active_peer_ids.size() * 2) {
-            uint32_t candidate_id = all_active_peer_ids[rr_idx % all_active_peer_ids.size()];
-            rr_idx++;
-            safety_guard++;
-
-            if (std::find(cmeta.replica_peer_ids.begin(), cmeta.replica_peer_ids.end(), candidate_id) ==
-                cmeta.replica_peer_ids.end()) {
-                cmeta.replica_peer_ids.push_back(candidate_id);
-            }
-        }
+void FileManager::retain_only_active_replicas(const std::unordered_set<uint32_t>& active_set) {
+    for (auto& kv : chunks_) {
+        auto& reps = kv.second.replica_peer_ids;
+        reps.erase(
+            std::remove_if(reps.begin(), reps.end(), [&](uint32_t pid) {
+                return active_set.find(pid) == active_set.end();
+            }),
+            reps.end()
+        );
     }
 }
 
@@ -237,8 +192,11 @@ void FileManager::merge_remote_metadata(
     const FileMeta& file_meta,
     const std::vector<uint32_t>& available_chunk_indices
 ) {
-    if (files_.find(file_meta.file_id) == files_.end()) {
+    auto fit = files_.find(file_meta.file_id);
+    if (fit == files_.end()) {
         files_[file_meta.file_id] = file_meta;
+    } else if (fit->second.chunk_checksums.empty() && !file_meta.chunk_checksums.empty()) {
+        fit->second.chunk_checksums = file_meta.chunk_checksums;
     }
 
     for (uint32_t idx : available_chunk_indices) {
@@ -252,17 +210,15 @@ void FileManager::merge_remote_metadata(
         if (idx < file_meta.chunk_checksums.size()) {
             cmeta.checksum = file_meta.chunk_checksums[idx];
         }
-
         if (owner_peer_id != 0 &&
-            std::find(cmeta.replica_peer_ids.begin(), cmeta.replica_peer_ids.end(), owner_peer_id) ==
-                cmeta.replica_peer_ids.end()) {
+            std::find(cmeta.replica_peer_ids.begin(), cmeta.replica_peer_ids.end(), owner_peer_id) == cmeta.replica_peer_ids.end()) {
             cmeta.replica_peer_ids.push_back(owner_peer_id);
         }
     }
 }
 
 std::string FileManager::export_metadata_payload() const {
-    // Format per line: FILE|<file_id>|<file_name>|<file_size>|<chunk_size>|<total_chunks>|<c0,c1,...>
+    // Format: FILE|<id>|<name>|<size>|<chunk_size>|<total_chunks>|<c0,c1,...>|<csum0,csum1,...>
     std::ostringstream oss;
     for (const auto& fkv : files_) {
         const FileMeta& fm = fkv.second;
@@ -271,8 +227,7 @@ std::string FileManager::export_metadata_payload() const {
             uint64_t ckey = make_chunk_key(fm.file_id, c);
             auto cit = chunks_.find(ckey);
             if (cit != chunks_.end() &&
-                std::find(cit->second.replica_peer_ids.begin(), cit->second.replica_peer_ids.end(), self_id_) !=
-                    cit->second.replica_peer_ids.end()) {
+                std::find(cit->second.replica_peer_ids.begin(), cit->second.replica_peer_ids.end(), self_id_) != cit->second.replica_peer_ids.end()) {
                 owned_indices.push_back(c);
             }
         }
@@ -282,6 +237,11 @@ std::string FileManager::export_metadata_payload() const {
         for (size_t i = 0; i < owned_indices.size(); ++i) {
             if (i > 0) oss << ",";
             oss << owned_indices[i];
+        }
+        oss << "|";
+        for (size_t i = 0; i < fm.chunk_checksums.size(); ++i) {
+            if (i > 0) oss << ",";
+            oss << fm.chunk_checksums[i];
         }
         oss << "\n";
     }
@@ -301,9 +261,7 @@ void FileManager::import_metadata_payload(uint32_t from_peer_id, const std::stri
             parts.push_back(token);
         }
 
-        if (parts.size() < 7 || parts[0] != "FILE") {
-            continue;
-        }
+        if (parts.size() < 7 || parts[0] != "FILE") continue;
 
         try {
             FileMeta fm;
@@ -318,9 +276,15 @@ void FileManager::import_metadata_payload(uint32_t from_peer_id, const std::stri
                 std::stringstream cs(parts[6]);
                 std::string idx_str;
                 while (std::getline(cs, idx_str, ',')) {
-                    if (!idx_str.empty()) {
-                        indices.push_back(static_cast<uint32_t>(std::stoul(idx_str)));
-                    }
+                    if (!idx_str.empty()) indices.push_back(static_cast<uint32_t>(std::stoul(idx_str)));
+                }
+            }
+
+            if (parts.size() >= 8 && !parts[7].empty()) {
+                std::stringstream sum_stream(parts[7]);
+                std::string sum_str;
+                while (std::getline(sum_stream, sum_str, ',')) {
+                    if (!sum_str.empty()) fm.chunk_checksums.push_back(static_cast<uint32_t>(std::stoul(sum_str)));
                 }
             }
 
@@ -329,12 +293,4 @@ void FileManager::import_metadata_payload(uint32_t from_peer_id, const std::stri
             continue;
         }
     }
-}
-
-const std::unordered_map<uint32_t, FileMeta>& FileManager::get_files() const {
-    return files_;
-}
-
-const std::unordered_map<uint64_t, ChunkMeta>& FileManager::get_chunks() const {
-    return chunks_;
 }
